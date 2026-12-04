@@ -294,6 +294,30 @@ window.__ModuleLoader__.load({
       return map[code] || '可以先重试；反复失败点右上角「诊断」复制错误码，发给开发者。'
     }
 
+    /**
+     * 顶栏徽章用的短原因。徽章只有一行、还要跟其它徽章并排，塞不进 hintFor 的长句。
+     * 长句走 Badge 的 title 与下面的错误条，这里只取「这个码是什么」这一层。
+     */
+    function draftErrShort(err) {
+      if (!err) return ''
+      const short = {
+        wechat_40164: '本机 IP 不在白名单',
+        wechat_40125: 'AppSecret 不对',
+        wechat_40013: 'AppID 不对',
+        wechat_48001: '账号没有发布权限',
+        wechat_45009: '当天接口额度用完',
+        wechat_45011: '调用太频繁',
+        credentials_missing: '还没配凭据',
+        backend_unreachable: '本机后端没响应',
+        network: '连不上本机后端',
+        timeout: '接口超时',
+      }
+      if (short[err.code]) return short[err.code]
+      // 没登记过的码就露出数字，至少能拿去搜 / 发给开发者
+      const code = String(err.code || '').replace(/^wechat_/, '')
+      return code ? `错误 ${code}` : '读取失败'
+    }
+
     /* ── 视觉 token ──────────────────────────────────────────── */
     const C = {
       label1: 'var(--dsw-alias-label-primary, #e8e8e8)',
@@ -466,7 +490,15 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function Badge({ tone, children }) {
+    /**
+     * 状态徽章。
+     *
+     * `title` 用来承载「这个错误码具体该怎么办」的完整说明。
+     * 曾经这里只有 `children`，于是 hintFor() 里写好的人话（原因 + 改法 + 影响面）
+     * 在徽章上完全没有出口 —— 用户看到「草稿错误：微信错误 40164」这么一串数字，
+     * 不知道 40164 是什么、也不知道下一步动手改哪里。详见顶部草稿箱徽章那处调用。
+     */
+    function Badge({ tone, title, children }) {
       const tones = {
         ok: { color: C.brand, bg: `color-mix(in srgb, ${C.brand} 12%, transparent)`, bd: `color-mix(in srgb, ${C.brand} 32%, transparent)` },
         draft: { color: C.brand, bg: `color-mix(in srgb, ${C.brand} 12%, transparent)`, bd: `color-mix(in srgb, ${C.brand} 34%, transparent)` },
@@ -478,6 +510,8 @@ window.__ModuleLoader__.load({
       return h(
         'span',
         {
+          // title 为空时不要挂一个空属性（屏幕阅读器会念出空提示）
+          ...(title ? { title } : {}),
           style: {
             display: 'inline-flex', alignItems: 'center', gap: 4,
             padding: '1px 7px', borderRadius: 99, fontSize: 10.5, fontWeight: 600,
@@ -728,6 +762,34 @@ window.__ModuleLoader__.load({
         setFlow((prev) => ({ ...prev, log: [...prev.log.slice(-60), line] }))
       }, [])
 
+      /**
+       * 读一次草稿箱数量，并把失败原因完整落到 draftErr 上。
+       *
+       * 收敛原因：这段逻辑原本在三处各写了一遍（初始化 effect、建草稿之后、顶栏刷新按钮），
+       * 其中两处 `.catch(() => {})` 把异常直接吞掉 —— 顶栏「刷新草稿数量」点下去
+       * 后端挂了也是零反馈。现在只有一个实现，失败一定进 draftErr，再由列表区的错误条显示。
+       */
+      const refreshDraftCount = useCallback(async (signal) => {
+        try {
+          const outcome = toOutcome(await api('state', {}, signal))
+          if (!aliveRef.current) return
+          if (outcome.ok) {
+            setDraftCount(outcome.data.total ?? 0)
+            setDraftErr(null)
+          } else {
+            // 失败必须落到界面上：只在成功时写 draftCount 的话，一失败就永远停在
+            // 「草稿读取中」，而真实原因（典型是 40164 IP 不在白名单）完全不可见。
+            setDraftErr(outcome.error)
+            setDraftCount(0)
+          }
+        } catch (error) {
+          if (!aliveRef.current) return
+          if (error && error.name === 'AbortError') return
+          setDraftErr({ code: error.code || 'network', message: error.message, hint: error.hint || hintFor('') })
+          setDraftCount(0)
+        }
+      }, [])
+
       const refreshList = useCallback(async (signal) => {
         setListErr(null)
         let outcome
@@ -784,30 +846,13 @@ window.__ModuleLoader__.load({
           void refreshList(controller.signal).catch((error) => {
             if (aliveRef.current) setListErr({ code: 'list_failed', message: error.message, hint: hintFor('') })
           })
-          void api('state').then((payload) => {
-            const outcome = toOutcome(payload)
-            if (!aliveRef.current) return
-            if (outcome.ok) {
-              setDraftCount(outcome.data.total ?? 0)
-              setDraftErr(null)
-            } else {
-              // 失败必须落到界面上。原来只在成功时写 draftCount，
-              // 一失败就永远停在 null → 徽章永远显示「草稿读取中」，
-              // 而真实原因（典型是 40164 IP 不在白名单）完全不可见。
-              setDraftErr(outcome.error)
-              setDraftCount(0)
-            }
-          }).catch((error) => {
-            if (!aliveRef.current) return
-            setDraftErr({ code: 'network', message: error.message, hint: hintFor('') })
-            setDraftCount(0)
-          })
+          void refreshDraftCount(controller.signal)
         }, 0)
         return () => {
           controller.abort()
           clearTimeout(kickoff)
         }
-      }, [refreshList])
+      }, [refreshList, refreshDraftCount])
 
       // 选中文章后拉详情（含校验）
       useEffect(() => {
@@ -957,7 +1002,7 @@ window.__ModuleLoader__.load({
           await refreshList()
           // 建草稿会写回 mediaId 与封面素材信息，详情必须重读，否则「封面素材」那行还是旧的
           setDetailV((n) => n + 1)
-          void api('state').then((p) => { const o = toOutcome(p); if (o.ok) setDraftCount(o.data.total ?? null) }).catch(() => {})
+          void refreshDraftCount()
         }
       }
 
@@ -1875,9 +1920,16 @@ window.__ModuleLoader__.load({
               { tone: backendOk ? 'ok' : 'err' },
               backendOk ? '后台已连通' : '后台未响应（重启 DSH 或新开会话）',
             ),
-            h(Badge, { tone: draftErr ? 'err' : draftCount == null ? 'idle' : 'ok' },
+            h(Badge, {
+              tone: draftErr ? 'err' : draftCount == null ? 'idle' : 'ok',
+              // 悬浮出完整说明：原因 + 改法 + 影响面（hintFor 里本来就写好了，以前没有出口）
+              title: draftErr
+                ? `${draftErr.code || ''}\n\n${draftErr.hint || hintFor(draftErr.code)}\n\n原始报错：${draftErr.message || '（无）'}`
+                : draftCount == null ? '正在读取草稿箱数量…' : `草稿箱里现有 ${draftCount} 条草稿`,
+            },
               draftErr
-                ? `草稿箱读不到：${(draftErr.code || '').replace(/^wechat_/, '微信错误 ')}`
+                // 徽章窄，放代码 + 一句短因。长解释走 title，不挤顶栏。
+                ? `草稿箱读不到 · ${draftErrShort(draftErr)}`
                 : draftCount == null ? '草稿读取中' : `草稿箱 ${draftCount} 条`),
             /* 右上角次要操作。
              * 之前是三个纯文字 ghost 按钮（设置 / 全屏 / 诊断），在深色主题里和背景几乎融为一体，
@@ -2033,6 +2085,20 @@ window.__ModuleLoader__.load({
             { className: 'wxmp-scroll', style: colStyle },
             h(SectionTitle, { extra: `${(articles || []).length} 篇` }, '我的文章'),
             listErr ? h(ErrorBox, { error: listErr, onRetry: () => void refreshList(), onDiagnose: () => void collectDiagnostics() }) : null,
+            /* 草稿箱错误必须在正文里有一块可见的位置。
+             * 以前这个错误只在顶栏徽章里露出一个码（「草稿错误：微信错误 40164」），
+             * 用户看得见数字、看不见「这句数字是什么意思、下一步该动手改哪里」，
+             * 而 hintFor 里那段人话其实早就写好了，只是没有出口。
+             * 点「刷新草稿数量」是 hint 里点名的动作，所以这里给它一个按钮。 */
+            draftErr ? h(ErrorBox, {
+              error: {
+                code: draftErr.code,
+                message: `草稿箱读不到（${draftErrShort(draftErr)}）`,
+                hint: draftErr.hint || hintFor(draftErr.code),
+              },
+              onRetry: () => void refreshDraftCount(),
+              onDiagnose: () => void collectDiagnostics(),
+            }) : null,
             (articles || []).length === 0 && !listErr
               ? h('div', { style: { color: C.label3, fontSize: 12, lineHeight: 1.7 } },
                   '还没有文章。点下面按钮新建一篇，标题 32 字以内。')
@@ -3018,7 +3084,7 @@ window.__ModuleLoader__.load({
               version: displayVersion,
               endpoint: API,
               draftCount,
-              onRefreshCount: () => void api('state').then((p) => { const o = toOutcome(p); if (o.ok) setDraftCount(o.data.total ?? null) }).catch(() => {}),
+              onRefreshCount: () => void refreshDraftCount(),
               busy,
               runAction,
               runtime,
